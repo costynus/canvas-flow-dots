@@ -5,22 +5,20 @@ const RADIUS = 4.5;
 const SVGNS = 'http://www.w3.org/2000/svg';
 
 const PRESETS = {
-  blue:   '#3d8bff',
-  cyan:   '#19d3f0',
-  green:  '#2ee59d',
-  yellow: '#ffd60a',
-  orange: '#ff8a1f',
-  pink:   '#ff3d7f',
-  violet: '#b066ff',
-  white:  '#ffffff',
+  1: 'var(--color-red)',
+  2: 'var(--color-orange)',
+  3: 'var(--color-yellow)',
+  4: 'var(--color-green)',
+  5: 'var(--color-cyan)',
+  6: 'var(--color-purple)',
 };
-const LEGACY = { 1: 'pink', 2: 'orange', 3: 'yellow', 4: 'green', 5: 'cyan', 6: 'violet' };
+const LEGACY = { blue: '5', cyan: '5', green: '4', yellow: '3', orange: '2', pink: '1', violet: '6', white: '#ffffff' };
+const normalize = (c) => LEGACY[c] || (typeof c === 'number' ? String(c) : c);
 function resolveColor(color) {
-  if (typeof color !== 'string' && typeof color !== 'number') return null;
-  if (Object.hasOwn(PRESETS, color)) return PRESETS[color];
-  if (Object.hasOwn(LEGACY, color)) return PRESETS[LEGACY[color]];
-  return typeof color === 'string' && /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(color)
-    ? color
+  const value = normalize(color);
+  if (Object.hasOwn(PRESETS, value)) return PRESETS[value];
+  return typeof value === 'string' && /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value)
+    ? value
     : null;
 }
 
@@ -158,11 +156,8 @@ module.exports = class CanvasFlowDots extends Plugin {
 
   renderPickerState(edges) {
     const cfg = (edges.find((e) => e.getData().flowDot) || edges[0]).getData().flowDot;
-    let color = cfg ? cfg.color : '';
-    if ((typeof color === 'string' || typeof color === 'number') && Object.hasOwn(LEGACY, color)) {
-      color = LEGACY[color];
-    }
-    const isPreset = color === '' || (typeof color === 'string' && Object.hasOwn(PRESETS, color));
+    const color = cfg ? normalize(cfg.color) : '';
+    const isPreset = color === '' || Object.hasOwn(PRESETS, color);
     this.picker.el.querySelectorAll('.flow-dot-swatch').forEach((sw) => {
       const key = sw.getAttribute('data-color');
       sw.toggleClass('is-active', isPreset ? key === color : key === 'custom');
