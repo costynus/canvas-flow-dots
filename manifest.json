@@ -1,0 +1,9 @@
+{
+  "id": "canvas-flow-dots",
+  "name": "Canvas Flow Dots",
+  "version": "0.6.2",
+  "minAppVersion": "1.5.0",
+  "description": "Moving dots along Canvas edges.",
+  "author": "costynus",
+  "isDesktopOnly": false
+}
