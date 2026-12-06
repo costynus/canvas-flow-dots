@@ -4,6 +4,13 @@ import { getFlowDot, setFlowDots } from './edge-data';
 import { isEdge } from './is-edge';
 import type { Canvas, CanvasEdge } from './types/canvas';
 
+// <input type="color"> only accepts #rrggbb.
+function toInputColor(hex: string): string {
+	const digits = hex.slice(1);
+	if (digits.length <= 4) return '#' + [...digits.slice(0, 3)].map((d) => d + d).join('');
+	return '#' + digits.slice(0, 6);
+}
+
 interface OpenPicker {
 	el: HTMLElement;
 	canvas: Canvas;
@@ -58,7 +65,7 @@ export class Picker {
 			previousButton.remove();
 			this.buttons.delete(canvas);
 		}
-		if (!edges.length) {
+		if (!edges.length || canvas.readonly) {
 			if (this.current?.canvas === canvas) this.close();
 			this.buttons.get(canvas)?.remove();
 			this.buttons.delete(canvas);
@@ -89,6 +96,10 @@ export class Picker {
 		const doc = menuEl.doc;
 		const el = doc.body.createDiv({ cls: 'cfd-picker' });
 		const apply = (color: string | null): void => {
+			if (canvas.readonly) {
+				this.close();
+				return;
+			}
 			const edges = [...canvas.selection].filter(isEdge);
 			setFlowDots(edges, color);
 			this.renderState(edges);
@@ -147,7 +158,7 @@ export class Picker {
 			swatch.toggleClass('cfd-active', isPreset ? key === color : key === 'custom');
 		});
 		if (!isPreset && resolveColor(color) && this.current.el.doc.activeElement !== this.current.input) {
-			this.current.input.value = color;
+			this.current.input.value = toInputColor(color);
 		}
 	}
 

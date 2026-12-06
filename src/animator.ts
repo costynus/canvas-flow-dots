@@ -19,14 +19,13 @@ function getPathEl(edge: CanvasEdge): SVGPathElement | null {
 }
 
 export class Animator {
-	private readonly startTime = performance.now();
+	private readonly startTime = Date.now();
 	private readonly dots = new WeakMap<CanvasEdge, SVGCircleElement>();
-	private readonly renderedDots = new Set<SVGCircleElement>();
 	private readonly paused = new WeakSet<Canvas>();
 	private readonly canvases = new Map<Canvas, HTMLElement>();
 	private readonly controls = new Map<Canvas, HTMLElement>();
 	private readonly controlObservers = new Map<Canvas, MutationObserver>();
-	private frameId: number | null = null;
+	private readonly frames = new Map<Window, number>();
 
 	setCanvases(next: Map<Canvas, HTMLElement>): void {
 		for (const [canvas, root] of this.canvases) {
@@ -42,33 +41,36 @@ export class Animator {
 			this.canvases.set(canvas, root);
 			this.ensureControlButton(root, canvas);
 		}
-		if (this.canvases.size) this.start();
-		else {
-			this.stopFrames();
-			for (const dot of this.renderedDots) dot.remove();
-			this.renderedDots.clear();
+		this.syncFrames();
+	}
+
+	private syncFrames(): void {
+		const windows = new Set<Window>();
+		for (const root of this.canvases.values()) windows.add(root.win);
+		for (const [win, id] of this.frames) {
+			if (windows.has(win)) continue;
+			win.cancelAnimationFrame(id);
+			this.frames.delete(win);
+		}
+		for (const win of windows) {
+			if (this.frames.has(win)) continue;
+			const loop = (): void => {
+				this.frame(win);
+				if (this.frames.has(win)) this.frames.set(win, win.requestAnimationFrame(loop));
+			};
+			this.frames.set(win, win.requestAnimationFrame(loop));
 		}
 	}
 
-	private start(): void {
-		if (this.frameId !== null) return;
-		this.frameId = window.requestAnimationFrame(this.tick);
-	}
-
 	stop(): void {
-		this.stopFrames();
+		for (const [win, id] of this.frames) win.cancelAnimationFrame(id);
+		this.frames.clear();
+		for (const canvas of this.canvases.keys()) this.removeDots(canvas);
 		for (const observer of this.controlObservers.values()) observer.disconnect();
 		this.controlObservers.clear();
 		for (const control of this.controls.values()) control.remove();
 		this.controls.clear();
 		this.canvases.clear();
-		for (const dot of this.renderedDots) dot.remove();
-		this.renderedDots.clear();
-	}
-
-	private stopFrames(): void {
-		if (this.frameId !== null) window.cancelAnimationFrame(this.frameId);
-		this.frameId = null;
 	}
 
 	togglePaused(canvas: Canvas): void {
@@ -78,18 +80,10 @@ export class Animator {
 		if (root) this.ensureControlButton(root, canvas);
 	}
 
-	private readonly tick = (now: number): void => {
-		this.frame(now);
-		this.frameId = window.requestAnimationFrame(this.tick);
-	};
-
-	private frame(now: number): void {
-		for (const dot of this.renderedDots) {
-			if (!dot.isConnected) this.renderedDots.delete(dot);
-		}
-		const time = (now - this.startTime) / 1000;
+	private frame(win: Window): void {
+		const time = (Date.now() - this.startTime) / 1000;
 		for (const [canvas, root] of this.canvases) {
-			if (root.doc.hidden) continue;
+			if (root.win !== win || root.doc.hidden || !root.isShown()) continue;
 			if (this.paused.has(canvas)) {
 				this.removeDots(canvas);
 				continue;
@@ -102,7 +96,6 @@ export class Animator {
 				if (!fill) {
 					if (dot) {
 						dot.remove();
-						this.renderedDots.delete(dot);
 						this.dots.delete(edge);
 					}
 					continue;
@@ -111,16 +104,12 @@ export class Animator {
 				const path = getPathEl(edge);
 				if (!path?.parentNode) continue;
 				if (!dot || dot.parentNode !== path.parentNode) {
-					if (dot) {
-						dot.remove();
-						this.renderedDots.delete(dot);
-					}
+					dot?.remove();
 					dot = path.doc.createElementNS(SVGNS, 'circle');
 					dot.classList.add('cfd-dot');
 					dot.setAttribute('r', String(RADIUS));
 					path.parentNode.appendChild(dot);
 					this.dots.set(edge, dot);
-					this.renderedDots.add(dot);
 				}
 				if (dot.dataset.fill !== fill) {
 					dot.dataset.fill = fill;
@@ -141,7 +130,6 @@ export class Animator {
 			const dot = this.dots.get(edge);
 			if (dot) {
 				dot.remove();
-				this.renderedDots.delete(dot);
 				this.dots.delete(edge);
 			}
 		}

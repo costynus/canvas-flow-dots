@@ -22,8 +22,7 @@ export interface Canvas {
 	edges: Map<string, CanvasEdge>;
 	selection: Set<unknown>;
 	menu: CanvasMenu;
-	getData(): { nodes: unknown[]; edges: CanvasEdgeData[] };
-	pushHistory(data: { nodes: unknown[]; edges: CanvasEdgeData[] }): void;
+	readonly: boolean;
 	requestSave(): void;
 }
 

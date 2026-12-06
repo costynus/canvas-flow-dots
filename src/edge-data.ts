@@ -6,7 +6,7 @@ export function getFlowDot(edge: CanvasEdge): FlowDotData | undefined {
 
 export function setFlowDots(edges: CanvasEdge[], color: string | null): void {
 	const canvas = edges[0]?.canvas;
-	if (!canvas) return;
+	if (!canvas || canvas.readonly) return;
 	let changed = false;
 	for (const edge of edges) {
 		if (edge.canvas !== canvas || (getFlowDot(edge)?.color ?? null) === color) continue;
@@ -16,8 +16,6 @@ export function setFlowDots(edges: CanvasEdge[], color: string | null): void {
 		edge.setData(data);
 		changed = true;
 	}
-	if (changed) {
-		canvas.pushHistory(canvas.getData());
-		canvas.requestSave();
-	}
+	// Obsidian records the history entry itself; an explicit pushHistory here made undo take two steps.
+	if (changed) canvas.requestSave();
 }
