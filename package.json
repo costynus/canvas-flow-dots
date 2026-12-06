@@ -1,6 +1,6 @@
 {
 	"name": "canvas-flow-dots",
-	"version": "0.7.0",
+	"version": "1.0.0",
 	"description": "Moving dots along Canvas edges.",
 	"main": "main.js",
 	"type": "module",
