@@ -1,20 +1,22 @@
-circle.flow-dot {
+circle.cfd-dot {
   pointer-events: none;
+  fill: var(--cfd-color);
   stroke: var(--background-primary);
   stroke-width: 1.5px;
   paint-order: stroke;
-  filter: drop-shadow(0 0 1.5px currentColor) drop-shadow(0 0 1px rgba(0, 0, 0, 0.5));
 }
 
-.flow-dot-control-floating {
+.cfd-control-floating {
   position: absolute;
   top: 12px;
   right: 12px;
   z-index: 10;
 }
 
-.flow-dot-picker {
+.cfd-picker {
   position: fixed;
+  left: var(--cfd-left);
+  top: var(--cfd-top);
   z-index: var(--layer-popover, 30);
   display: flex;
   align-items: center;
@@ -26,8 +28,9 @@ circle.flow-dot {
   box-shadow: var(--shadow-s);
 }
 
-.flow-dot-swatch {
+.cfd-swatch {
   position: relative;
+  background: var(--cfd-color);
   width: 20px;
   height: 20px;
   border-radius: 50%;
@@ -38,29 +41,29 @@ circle.flow-dot {
   transition: transform 80ms ease;
 }
 
-.flow-dot-swatch:hover {
+.cfd-swatch:hover {
   transform: scale(1.1);
 }
 
-.flow-dot-swatch.is-active {
+.cfd-swatch.cfd-active {
   box-shadow: 0 0 0 2px var(--background-primary), 0 0 0 4px var(--text-muted);
 }
 
-.flow-dot-swatch.mod-off {
+.cfd-swatch.cfd-off {
   background: var(--background-modifier-border);
   color: var(--text-muted);
 }
 
-.flow-dot-swatch.mod-off svg {
+.cfd-swatch.cfd-off svg {
   width: 12px;
   height: 12px;
 }
 
-.flow-dot-swatch.mod-custom {
+.cfd-swatch.cfd-custom {
   background: conic-gradient(#e05555, #e8a33d, #e6d35a, #6cc070, #4fb8c9, #4a7bf7, #9a6fd8, #e05555);
 }
 
-.flow-dot-swatch.mod-custom input[type="color"] {
+.cfd-swatch.cfd-custom input[type="color"] {
   position: absolute;
   inset: 0;
   opacity: 0;

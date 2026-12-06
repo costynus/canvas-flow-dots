@@ -1,11 +1,16 @@
 # Canvas Flow Dots
 
-An Obsidian plugin that animates colored dots along Canvas connections.
+Animated colored dots that flow along connections in Obsidian Canvas.
 
-## Install
+![Flow dots in a canvas](docs/demo.gif)
 
-Copy `main.js`, `manifest.json`, and `styles.css` into `.obsidian/plugins/canvas-flow-dots/` in your vault, then enable **Canvas Flow Dots** under **Settings → Community plugins**.
+## Features
 
-## Use
+- Dots move along selected connections in the direction of the arrow.
+- Pick a color from the selection toolbar: six theme colors or a custom one.
+- Colors are saved in the `.canvas` file.
+- Pause or resume per canvas from the Canvas controls or a command.
 
-Select one or more connections in a Canvas and click the dot button in the selection toolbar. Choose a preset color or a custom color; choose **Off** to remove the dots. Use the Canvas control button or the **Toggle flow dots in current canvas** command to pause or resume animation.
+![Color picker](docs/color-picker.png)
+
+![Flow dots](docs/flow-dots.png)
