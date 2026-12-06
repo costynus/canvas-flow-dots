@@ -4,7 +4,7 @@ An Obsidian plugin that animates colored dots along Canvas connections.
 
 ## Install
 
-Copy `main.js`, `manifest.json`, and `styles.css` into `.obsidian/plugins/canvas-flow-dots/` in your vault, then enable **Canvas Flow Dots** under **Settings → Community plugins**.
+Run `npm ci` and `npm run build`, then copy the generated `main.js`, `manifest.json`, and `styles.css` into `.obsidian/plugins/canvas-flow-dots/` in your vault. Enable **Canvas Flow Dots** under **Settings → Community plugins**.
 
 ## Use
 
