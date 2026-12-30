@@ -9,6 +9,7 @@ export default defineConfig(
 		'esbuild.config.mjs',
 		'version-bump.mjs',
 		'versions.json',
+		'scripts/**',
 		'main.js',
 		'package.json',
 		'package-lock.json',

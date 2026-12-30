@@ -1,11 +1,15 @@
 import { setIcon, setTooltip, View } from 'obsidian';
 import { resolveColor } from './colors';
 import { getFlowDot } from './edge-data';
-import type { Canvas, CanvasEdge } from './types/canvas';
+import { geometryFromPath, positionAt, type EdgeGeometry } from './geometry';
+import type { BBox, Canvas, CanvasEdge } from './types/canvas';
 
 const SPEED = 90;
 const RADIUS = 4.5;
 const SVGNS = 'http://www.w3.org/2000/svg';
+const SLOW_MS = 250;
+const MIN_MOVE = 0.05;
+const MIN_SCREEN_RADIUS = 0.75;
 
 export function getCanvas(view: View | undefined): Canvas | undefined {
 	if (view?.getViewType() !== 'canvas') return undefined;
@@ -18,121 +22,345 @@ function getPathEl(edge: CanvasEdge): SVGPathElement | null {
 		?? null;
 }
 
+interface EdgeState {
+	edge: CanvasEdge;
+	color: string;
+	dot: SVGCircleElement;
+	geometry: EdgeGeometry;
+	visible: boolean;
+	placed: boolean;
+	painted: number;
+	lastX: number;
+	lastY: number;
+}
+
+interface CanvasRuntime {
+	root: HTMLElement;
+	edges: Map<CanvasEdge, EdgeState>;
+	visible: EdgeState[];
+	viewport: BBox | null;
+	cull: boolean;
+	tooSmall: boolean;
+	geometryDirty: boolean;
+}
+
 export class Animator {
-	private readonly startTime = Date.now();
-	private readonly dots = new WeakMap<CanvasEdge, SVGCircleElement>();
+	private readonly point = { x: 0, y: 0 };
 	private readonly paused = new WeakSet<Canvas>();
-	private readonly canvases = new Map<Canvas, HTMLElement>();
+	private readonly runtimes = new Map<Canvas, CanvasRuntime>();
 	private readonly controls = new Map<Canvas, HTMLElement>();
 	private readonly controlObservers = new Map<Canvas, MutationObserver>();
 	private readonly frames = new Map<Window, number>();
+	private readonly loopGen = new Map<Window, number>();
+	private readonly motion = new WeakMap<Window, MediaQueryList>();
+	private readonly watchedDocs = new Map<Document, () => void>();
+	private slowTimer = 0;
+	private tick = 0;
 
-	setCanvases(next: Map<Canvas, HTMLElement>): void {
-		for (const [canvas, root] of this.canvases) {
-			if (next.get(canvas) === root) continue;
-			this.removeDots(canvas);
-			this.controls.get(canvas)?.remove();
-			this.controls.delete(canvas);
-			this.controlObservers.get(canvas)?.disconnect();
-			this.controlObservers.delete(canvas);
-		}
-		this.canvases.clear();
-		for (const [canvas, root] of next) {
-			this.canvases.set(canvas, root);
-			this.ensureControlButton(root, canvas);
-		}
-		this.syncFrames();
+	constructor() {
+		this.slowTimer = window.setInterval(() => this.slowPass(), SLOW_MS);
 	}
 
-	private syncFrames(): void {
-		const windows = new Set<Window>();
-		for (const root of this.canvases.values()) windows.add(root.win);
-		for (const [win, id] of this.frames) {
-			if (windows.has(win)) continue;
-			win.cancelAnimationFrame(id);
-			this.frames.delete(win);
+	setCanvases(next: Map<Canvas, HTMLElement>): void {
+		for (const canvas of [...this.runtimes.keys()]) {
+			const runtime = this.runtimes.get(canvas);
+			if (runtime && next.get(canvas) === runtime.root) continue;
+			this.dropCanvas(canvas);
 		}
-		for (const win of windows) {
-			if (this.frames.has(win)) continue;
-			const loop = (): void => {
-				this.frame(win);
-				if (this.frames.has(win)) this.frames.set(win, win.requestAnimationFrame(loop));
-			};
-			this.frames.set(win, win.requestAnimationFrame(loop));
+		for (const [canvas, root] of next) {
+			if (!this.runtimes.has(canvas)) this.runtimes.set(canvas, this.createRuntime(root));
+			this.ensureControlButton(root, canvas);
+			this.watchDoc(root.doc);
 		}
+		this.pruneDocs();
+		this.slowPass();
+	}
+
+	refresh(): void {
+		this.slowPass();
 	}
 
 	stop(): void {
-		for (const [win, id] of this.frames) win.cancelAnimationFrame(id);
-		this.frames.clear();
-		for (const canvas of this.canvases.keys()) this.removeDots(canvas);
-		for (const observer of this.controlObservers.values()) observer.disconnect();
-		this.controlObservers.clear();
-		for (const control of this.controls.values()) control.remove();
-		this.controls.clear();
-		this.canvases.clear();
+		if (this.slowTimer) {
+			window.clearInterval(this.slowTimer);
+			this.slowTimer = 0;
+		}
+		for (const win of this.frames.keys()) this.stopLoop(win);
+		for (const canvas of [...this.runtimes.keys()]) this.dropCanvas(canvas);
+		for (const [doc, onChange] of this.watchedDocs) doc.removeEventListener('visibilitychange', onChange);
+		this.watchedDocs.clear();
 	}
 
 	togglePaused(canvas: Canvas): void {
-		if (this.paused.has(canvas)) this.paused.delete(canvas);
-		else this.paused.add(canvas);
-		const root = this.canvases.get(canvas);
-		if (root) this.ensureControlButton(root, canvas);
+		const runtime = this.runtimes.get(canvas);
+		if (this.paused.has(canvas)) {
+			this.paused.delete(canvas);
+			this.slowPass();
+		} else {
+			this.paused.add(canvas);
+			if (runtime) this.clearEdges(runtime);
+			this.syncLoops();
+		}
+		if (runtime) this.ensureControlButton(runtime.root, canvas);
 	}
 
-	private frame(win: Window): void {
-		const time = (Date.now() - this.startTime) / 1000;
-		for (const [canvas, root] of this.canvases) {
-			if (root.win !== win || root.doc.hidden || !root.isShown()) continue;
-			if (this.paused.has(canvas)) {
-				this.removeDots(canvas);
-				continue;
-			}
+	private createRuntime(root: HTMLElement): CanvasRuntime {
+		return {
+			root,
+			edges: new Map(),
+			visible: [],
+			viewport: null,
+			cull: false,
+			tooSmall: false,
+			geometryDirty: true,
+		};
+	}
 
+	private frame(win: Window): boolean {
+		if (!this.windowNeedsFrames(win)) return false;
+		const now = win.performance.now();
+		const reduced = this.reducedMotion(win);
+		this.tick++;
+		for (const [canvas, runtime] of this.runtimes) {
+			if (runtime.root.win !== win || !this.canvasAwake(canvas, runtime)) continue;
+			this.drawCanvas(canvas, runtime, now, reduced);
+		}
+		return this.windowNeedsFrames(win);
+	}
+
+	private drawCanvas(canvas: Canvas, runtime: CanvasRuntime, now: number, reduced: boolean): void {
+		const viewChanged = this.readViewport(canvas, runtime);
+		const scale = scaleOf(canvas);
+		if (RADIUS * scale < MIN_SCREEN_RADIUS) {
+			if (!runtime.tooSmall) this.hideAll(runtime);
+			runtime.tooSmall = true;
+			return;
+		}
+		const leftTooSmall = runtime.tooSmall;
+		runtime.tooSmall = false;
+		if (viewChanged || runtime.geometryDirty || leftTooSmall) {
+			this.rebuildVisible(runtime);
+			runtime.geometryDirty = false;
+		}
+
+		let bboxChanged = false;
+		for (const state of runtime.visible) {
+			if (this.refreshGeometry(state)) bboxChanged = true;
+			this.place(state, now, reduced);
+		}
+		if (!bboxChanged) return;
+
+		this.rebuildVisible(runtime);
+		for (const state of runtime.visible) {
+			if (state.painted === this.tick) continue;
+			this.refreshGeometry(state);
+			this.place(state, now, reduced);
+		}
+	}
+
+	private readViewport(canvas: Canvas, runtime: CanvasRuntime): boolean {
+		const reading = viewportOf(canvas);
+		if (reading === undefined) {
+			if (!runtime.cull && runtime.viewport === null) return false;
+			runtime.cull = false;
+			runtime.viewport = null;
+			return true;
+		}
+		if (!reading) return false;
+		if (runtime.cull && sameBBox(runtime.viewport, reading)) return false;
+		runtime.cull = true;
+		runtime.viewport = copyBBox(reading);
+		return true;
+	}
+
+	private rebuildVisible(runtime: CanvasRuntime): void {
+		const view = runtime.viewport;
+		const cull = runtime.cull && view !== null;
+		const next: EdgeState[] = [];
+		for (const state of runtime.edges.values()) {
+			const on = !cull || hits(state.geometry, view, RADIUS);
+			this.setVisible(state, on);
+			if (on) next.push(state);
+		}
+		runtime.visible = next;
+	}
+
+	private hideAll(runtime: CanvasRuntime): void {
+		for (const state of runtime.edges.values()) this.setVisible(state, false);
+		runtime.visible = [];
+	}
+
+	private setVisible(state: EdgeState, visible: boolean): void {
+		if (state.visible === visible) return;
+		state.visible = visible;
+		state.dot.classList.toggle('cfd-hidden', !visible);
+		if (visible) state.placed = false;
+	}
+
+	private refreshGeometry(state: EdgeState): boolean {
+		const path = getPathEl(state.edge);
+		if (!path?.parentNode) return false;
+		if (state.dot.parentNode !== path.parentNode) path.parentNode.appendChild(state.dot);
+		const next = geometryFromPath(path, state.geometry);
+		if (!next || next === state.geometry) return false;
+		state.geometry = next;
+		state.placed = false;
+		return true;
+	}
+
+	private place(state: EdgeState, now: number, reduced: boolean): void {
+		const geom = state.geometry;
+		positionAt(geom, reduced ? geom.length / 2 : (now / 1000) * SPEED, this.point);
+		const x = this.point.x;
+		const y = this.point.y;
+		state.painted = this.tick;
+		if (state.placed && Math.abs(x - state.lastX) < MIN_MOVE && Math.abs(y - state.lastY) < MIN_MOVE) return;
+		state.dot.setAttribute('transform', `translate(${x},${y})`);
+		state.lastX = x;
+		state.lastY = y;
+		state.placed = true;
+	}
+
+	private slowPass(): void {
+		for (const [canvas, runtime] of this.runtimes) {
+			if (this.paused.has(canvas)) continue;
+			const seen = new Set<CanvasEdge>();
+			let changed = false;
 			for (const edge of canvas.edges.values()) {
-				const config = getFlowDot(edge);
-				let dot = this.dots.get(edge);
-				const fill = config && resolveColor(config.color);
-				if (!fill) {
-					if (dot) {
-						dot.remove();
-						this.dots.delete(edge);
-					}
-					continue;
-				}
-
+				const fill = resolveColor(getFlowDot(edge)?.color);
+				if (!fill) continue;
 				const path = getPathEl(edge);
 				if (!path?.parentNode) continue;
-				if (!dot || dot.parentNode !== path.parentNode) {
-					dot?.remove();
-					dot = path.doc.createElementNS(SVGNS, 'circle');
-					dot.classList.add('cfd-dot');
-					dot.setAttribute('r', String(RADIUS));
-					path.parentNode.appendChild(dot);
-					this.dots.set(edge, dot);
+				const geometry = geometryFromPath(path, runtime.edges.get(edge)?.geometry ?? null);
+				if (!geometry) continue;
+				seen.add(edge);
+				const state = runtime.edges.get(edge);
+				if (!state) {
+					runtime.edges.set(edge, {
+						edge,
+						color: fill,
+						dot: createDot(path, fill),
+						geometry,
+						visible: false,
+						placed: false,
+						painted: 0,
+						lastX: 0,
+						lastY: 0,
+					});
+					changed = true;
+					continue;
 				}
-				if (dot.dataset.fill !== fill) {
-					dot.dataset.fill = fill;
-					dot.setCssProps({ '--cfd-color': fill });
+				if (state.color !== fill) {
+					state.color = fill;
+					state.dot.dataset.fill = fill;
+					state.dot.setCssProps({ '--cfd-color': fill });
 				}
-
-				const length = path.getTotalLength();
-				if (!length) continue;
-				const point = path.getPointAtLength((time * SPEED) % length);
-				dot.setAttribute('cx', String(point.x));
-				dot.setAttribute('cy', String(point.y));
+				if (state.geometry !== geometry) {
+					state.geometry = geometry;
+					state.placed = false;
+					changed = true;
+				}
+				if (state.dot.parentNode !== path.parentNode) path.parentNode.appendChild(state.dot);
 			}
+			for (const [edge, state] of runtime.edges) {
+				if (seen.has(edge)) continue;
+				state.dot.remove();
+				runtime.edges.delete(edge);
+				changed = true;
+			}
+			if (changed) runtime.geometryDirty = true;
+		}
+		this.syncLoops();
+	}
+
+	private canvasAwake(canvas: Canvas, runtime: CanvasRuntime): boolean {
+		return !this.paused.has(canvas)
+			&& runtime.edges.size > 0
+			&& runtime.root.isShown()
+			&& !runtime.root.doc.hidden;
+	}
+
+	private windowNeedsFrames(win: Window): boolean {
+		for (const [canvas, runtime] of this.runtimes) {
+			if (runtime.root.win === win && this.canvasAwake(canvas, runtime)) return true;
+		}
+		return false;
+	}
+
+	private syncLoops(): void {
+		const needed = new Set<Window>();
+		for (const [canvas, runtime] of this.runtimes) {
+			if (this.canvasAwake(canvas, runtime)) needed.add(runtime.root.win);
+		}
+		for (const win of this.frames.keys()) {
+			if (!needed.has(win)) this.stopLoop(win);
+		}
+		for (const win of needed) this.requestLoop(win);
+	}
+
+	private requestLoop(win: Window): void {
+		if (this.frames.has(win)) return;
+		const gen = (this.loopGen.get(win) ?? 0) + 1;
+		this.loopGen.set(win, gen);
+		const loop = (): void => {
+			if (this.loopGen.get(win) !== gen) return;
+			if (!this.frame(win) || this.loopGen.get(win) !== gen) {
+				if (this.loopGen.get(win) === gen) this.frames.delete(win);
+				return;
+			}
+			this.frames.set(win, win.requestAnimationFrame(loop));
+		};
+		this.frames.set(win, win.requestAnimationFrame(loop));
+	}
+
+	private stopLoop(win: Window): void {
+		const id = this.frames.get(win);
+		if (id !== undefined) win.cancelAnimationFrame(id);
+		this.frames.delete(win);
+		this.loopGen.set(win, (this.loopGen.get(win) ?? 0) + 1);
+	}
+
+	private reducedMotion(win: Window): boolean {
+		let query = this.motion.get(win);
+		if (!query) {
+			query = win.matchMedia('(prefers-reduced-motion: reduce)');
+			this.motion.set(win, query);
+		}
+		return query.matches;
+	}
+
+	private watchDoc(doc: Document): void {
+		if (this.watchedDocs.has(doc)) return;
+		const onChange = (): void => this.syncLoops();
+		doc.addEventListener('visibilitychange', onChange);
+		this.watchedDocs.set(doc, onChange);
+	}
+
+	private pruneDocs(): void {
+		const live = new Set<Document>();
+		for (const runtime of this.runtimes.values()) live.add(runtime.root.doc);
+		for (const [doc, onChange] of this.watchedDocs) {
+			if (live.has(doc)) continue;
+			doc.removeEventListener('visibilitychange', onChange);
+			this.watchedDocs.delete(doc);
 		}
 	}
 
-	private removeDots(canvas: Canvas): void {
-		for (const edge of canvas.edges.values()) {
-			const dot = this.dots.get(edge);
-			if (dot) {
-				dot.remove();
-				this.dots.delete(edge);
-			}
-		}
+	private clearEdges(runtime: CanvasRuntime): void {
+		for (const state of runtime.edges.values()) state.dot.remove();
+		runtime.edges.clear();
+		runtime.visible = [];
+		runtime.geometryDirty = true;
+	}
+
+	private dropCanvas(canvas: Canvas): void {
+		const runtime = this.runtimes.get(canvas);
+		if (runtime) this.clearEdges(runtime);
+		this.controls.get(canvas)?.remove();
+		this.controls.delete(canvas);
+		this.controlObservers.get(canvas)?.disconnect();
+		this.controlObservers.delete(canvas);
+		this.runtimes.delete(canvas);
 	}
 
 	private ensureControlButton(root: HTMLElement, canvas: Canvas): void {
@@ -174,4 +402,47 @@ export class Animator {
 			setTooltip(button, state === 'paused' ? 'Play flow dots' : 'Pause flow dots', { placement: 'left' });
 		}
 	}
+}
+
+function createDot(path: SVGPathElement, fill: string): SVGCircleElement {
+	const dot = path.doc.createElementNS(SVGNS, 'circle');
+	dot.classList.add('cfd-dot', 'cfd-hidden');
+	dot.setAttribute('r', String(RADIUS));
+	dot.dataset.fill = fill;
+	dot.setCssProps({ '--cfd-color': fill });
+	path.parentNode?.appendChild(dot);
+	return dot;
+}
+
+function viewportOf(canvas: Canvas): BBox | null | undefined {
+	if (typeof canvas.getViewportBBox !== 'function') return undefined;
+	const box = canvas.getViewportBBox();
+	if (!box || !Number.isFinite(box.minX) || !Number.isFinite(box.minY) || !Number.isFinite(box.maxX) || !Number.isFinite(box.maxY)) {
+		return null;
+	}
+	return box;
+}
+
+function scaleOf(canvas: Canvas): number {
+	if (typeof canvas.scale === 'number' && Number.isFinite(canvas.scale) && canvas.scale > 0) return canvas.scale;
+	if (typeof canvas.zoom === 'number' && Number.isFinite(canvas.zoom)) {
+		const scale = 2 ** canvas.zoom;
+		if (Number.isFinite(scale) && scale > 0) return scale;
+	}
+	return 1;
+}
+
+function copyBBox(box: BBox): BBox {
+	return { minX: box.minX, minY: box.minY, maxX: box.maxX, maxY: box.maxY };
+}
+
+function sameBBox(a: BBox | null, b: BBox): boolean {
+	return a !== null && a.minX === b.minX && a.minY === b.minY && a.maxX === b.maxX && a.maxY === b.maxY;
+}
+
+function hits(geom: EdgeGeometry, view: BBox, margin: number): boolean {
+	return geom.maxX + margin >= view.minX
+		&& geom.minX - margin <= view.maxX
+		&& geom.maxY + margin >= view.minY
+		&& geom.minY - margin <= view.maxY;
 }
