@@ -19,6 +19,8 @@ interface OpenPicker {
 }
 
 export class Picker {
+	constructor(private readonly onApply: () => void = () => {}) {}
+
 	private current: OpenPicker | null = null;
 	private readonly buttons = new Map<Canvas, HTMLElement>();
 	private readonly observers = new Map<Canvas, { menuEl: HTMLElement; observer: MutationObserver }>();
@@ -102,6 +104,7 @@ export class Picker {
 			}
 			const edges = [...canvas.selection].filter(isEdge);
 			setFlowDots(edges, color);
+			this.onApply();
 			this.renderState(edges);
 		};
 

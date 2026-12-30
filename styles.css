@@ -6,6 +6,10 @@ circle.cfd-dot {
   paint-order: stroke;
 }
 
+.cfd-hidden {
+  display: none;
+}
+
 .cfd-control-floating {
   position: absolute;
   top: 12px;

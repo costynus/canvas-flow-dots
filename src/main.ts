@@ -8,8 +8,8 @@ export default class CanvasFlowDots extends Plugin {
 	private picker: Picker | null = null;
 
 	onload(): void {
-		this.picker = new Picker();
 		this.animator = new Animator();
+		this.picker = new Picker(() => this.animator?.refresh());
 		this.registerEvent(this.app.workspace.on('layout-change', () => this.syncCanvases()));
 		this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.picker?.close()));
 		this.app.workspace.onLayoutReady(() => this.syncCanvases());
