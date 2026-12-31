@@ -49,6 +49,8 @@ interface CanvasRuntime {
 	cull: boolean;
 	radius: number;
 	reduced: boolean;
+	/** Whether the slow pass last saw this canvas on screen. */
+	shown: boolean;
 	geometryDirty: boolean;
 	/** Something changed that the next frame must draw. */
 	dirty: boolean;
@@ -126,15 +128,13 @@ export class Animator {
 			cull: false,
 			radius: RADIUS,
 			reduced: false,
+			shown: false,
 			geometryDirty: true,
 			dirty: true,
 			wakeUntil: 0,
 			unlisten: () => {},
 		};
-		const wake = (): void => {
-			runtime.wakeUntil = root.win.performance.now() + WAKE_MS;
-			if (this.canvasAwake(canvas, runtime)) this.requestLoop(root.win);
-		};
+		const wake = (): void => this.wake(canvas, runtime);
 		const onPointerMove = (event: PointerEvent): void => {
 			if (event.buttons !== 0) wake();
 		};
@@ -144,7 +144,11 @@ export class Animator {
 		root.addEventListener('pointermove', onPointerMove, passive);
 		root.addEventListener('touchmove', wake, passive);
 		root.addEventListener('keydown', wake, true);
+		// A resize changes what is in view without any input on the canvas.
+		const resizeObserver = new (root.win as Window & { ResizeObserver: typeof ResizeObserver }).ResizeObserver(wake);
+		resizeObserver.observe(root);
 		runtime.unlisten = () => {
+			resizeObserver.disconnect();
 			root.removeEventListener('wheel', wake, passive);
 			root.removeEventListener('pointerdown', wake, passive);
 			root.removeEventListener('pointermove', onPointerMove, passive);
@@ -152,6 +156,13 @@ export class Animator {
 			root.removeEventListener('keydown', wake, true);
 		};
 		return runtime;
+	}
+
+	/** Draw on the next frame and keep frames coming for a moment. */
+	private wake(canvas: Canvas, runtime: CanvasRuntime): void {
+		runtime.dirty = true;
+		runtime.wakeUntil = runtime.root.win.performance.now() + WAKE_MS;
+		if (this.canvasAwake(canvas, runtime)) this.requestLoop(runtime.root.win);
 	}
 
 	private frame(win: Window): boolean {
@@ -168,7 +179,7 @@ export class Animator {
 
 	private drawCanvas(canvas: Canvas, runtime: CanvasRuntime, now: number, reduced: boolean): void {
 		const viewChanged = this.readViewport(canvas, runtime);
-		const radius = Math.max(RADIUS, MIN_SCREEN_RADIUS / scaleOf(canvas));
+		const radius = radiusFor(canvas);
 		const radiusChanged = Math.abs(radius - runtime.radius) > runtime.radius * 0.02;
 		if (radiusChanged) runtime.radius = radius;
 		if (viewChanged || runtime.geometryDirty || radiusChanged) {
@@ -257,8 +268,24 @@ export class Animator {
 
 	private slowPass(): void {
 		for (const [canvas, runtime] of this.runtimes) {
-			// Paused canvases and canvases nobody can see are left alone until they come back.
-			if (this.paused.has(canvas) || !runtime.root.isShown() || runtime.root.doc.hidden) continue;
+			if (this.paused.has(canvas)) continue;
+			// Canvases nobody can see are left alone until they come back.
+			if (!runtime.root.isShown() || runtime.root.doc.hidden) {
+				runtime.shown = false;
+				continue;
+			}
+			if (!runtime.shown) {
+				// Back on screen: its size and view may be new, so redraw.
+				runtime.shown = true;
+				this.wake(canvas, runtime);
+			}
+			// The view can move without input on the canvas: window resize, zoom to fit,
+			// a command. Catch that here, so a sleeping loop still notices.
+			const view = viewportOf(canvas);
+			const radius = radiusFor(canvas);
+			if ((view && !sameBBox(runtime.viewport, view)) || Math.abs(radius - runtime.radius) > runtime.radius * 0.02) {
+				this.wake(canvas, runtime);
+			}
 			const reduced = this.reducedMotion(runtime.root.win);
 			let changed = false;
 			if (runtime.reduced !== reduced) {
@@ -493,7 +520,13 @@ function viewportOf(canvas: Canvas): BBox | null | undefined {
 	if (!box || !Number.isFinite(box.minX) || !Number.isFinite(box.minY) || !Number.isFinite(box.maxX) || !Number.isFinite(box.maxY)) {
 		return null;
 	}
+	// An empty box means the canvas has no size yet (just shown, or hidden): no reading.
+	if (box.maxX <= box.minX || box.maxY <= box.minY) return null;
 	return box;
+}
+
+function radiusFor(canvas: Canvas): number {
+	return Math.max(RADIUS, MIN_SCREEN_RADIUS / scaleOf(canvas));
 }
 
 function scaleOf(canvas: Canvas): number {
