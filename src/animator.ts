@@ -1,6 +1,6 @@
 import { setIcon, setTooltip, View } from 'obsidian';
 import { resolveColor } from './colors';
-import { getFlowDot } from './edge-data';
+import { isReversed } from './edge-data';
 import { geometryFromPath, positionAt, type EdgeGeometry } from './geometry';
 import type { BBox, Canvas, CanvasEdge } from './types/canvas';
 
@@ -9,7 +9,12 @@ const RADIUS = 4.5;
 const SVGNS = 'http://www.w3.org/2000/svg';
 const SLOW_MS = 250;
 const MIN_MOVE = 0.05;
-const MIN_SCREEN_RADIUS = 0.75;
+// Dots never shrink below this radius on screen. Zoomed far out, they grow in canvas
+// units instead of disappearing, so a whole diagram still shows its flow.
+const MIN_SCREEN_RADIUS = 1.5;
+// After user input on a canvas, keep frames coming this long, so zoom and pan
+// animations are drawn even when the loop would otherwise sleep.
+const WAKE_MS = 600;
 
 export function getCanvas(view: View | undefined): Canvas | undefined {
 	if (view?.getViewType() !== 'canvas') return undefined;
@@ -25,7 +30,9 @@ function getPathEl(edge: CanvasEdge): SVGPathElement | null {
 interface EdgeState {
 	edge: CanvasEdge;
 	color: string;
+	reversed: boolean;
 	dot: SVGCircleElement;
+	radius: number;
 	geometry: EdgeGeometry;
 	visible: boolean;
 	placed: boolean;
@@ -40,8 +47,15 @@ interface CanvasRuntime {
 	visible: EdgeState[];
 	viewport: BBox | null;
 	cull: boolean;
-	tooSmall: boolean;
+	radius: number;
+	reduced: boolean;
+	/** Whether the slow pass last saw this canvas on screen. */
+	shown: boolean;
 	geometryDirty: boolean;
+	/** Something changed that the next frame must draw. */
+	dirty: boolean;
+	wakeUntil: number;
+	unlisten: () => void;
 }
 
 export class Animator {
@@ -68,7 +82,7 @@ export class Animator {
 			this.dropCanvas(canvas);
 		}
 		for (const [canvas, root] of next) {
-			if (!this.runtimes.has(canvas)) this.runtimes.set(canvas, this.createRuntime(root));
+			if (!this.runtimes.has(canvas)) this.runtimes.set(canvas, this.createRuntime(canvas, root));
 			this.ensureControlButton(root, canvas);
 			this.watchDoc(root.doc);
 		}
@@ -85,7 +99,8 @@ export class Animator {
 			window.clearInterval(this.slowTimer);
 			this.slowTimer = 0;
 		}
-		for (const win of this.frames.keys()) this.stopLoop(win);
+		for (const win of [...this.frames.keys()]) this.stopLoop(win);
+		this.loopGen.clear();
 		for (const canvas of [...this.runtimes.keys()]) this.dropCanvas(canvas);
 		for (const [doc, onChange] of this.watchedDocs) doc.removeEventListener('visibilitychange', onChange);
 		this.watchedDocs.clear();
@@ -104,41 +119,70 @@ export class Animator {
 		if (runtime) this.ensureControlButton(runtime.root, canvas);
 	}
 
-	private createRuntime(root: HTMLElement): CanvasRuntime {
-		return {
+	private createRuntime(canvas: Canvas, root: HTMLElement): CanvasRuntime {
+		const runtime: CanvasRuntime = {
 			root,
 			edges: new Map(),
 			visible: [],
 			viewport: null,
 			cull: false,
-			tooSmall: false,
+			radius: RADIUS,
+			reduced: false,
+			shown: false,
 			geometryDirty: true,
+			dirty: true,
+			wakeUntil: 0,
+			unlisten: () => {},
 		};
+		const wake = (): void => this.wake(canvas, runtime);
+		const onPointerMove = (event: PointerEvent): void => {
+			if (event.buttons !== 0) wake();
+		};
+		const passive = { capture: true, passive: true };
+		root.addEventListener('wheel', wake, passive);
+		root.addEventListener('pointerdown', wake, passive);
+		root.addEventListener('pointermove', onPointerMove, passive);
+		root.addEventListener('touchmove', wake, passive);
+		root.addEventListener('keydown', wake, true);
+		// A resize changes what is in view without any input on the canvas.
+		const resizeObserver = new (root.win as Window & { ResizeObserver: typeof ResizeObserver }).ResizeObserver(wake);
+		resizeObserver.observe(root);
+		runtime.unlisten = () => {
+			resizeObserver.disconnect();
+			root.removeEventListener('wheel', wake, passive);
+			root.removeEventListener('pointerdown', wake, passive);
+			root.removeEventListener('pointermove', onPointerMove, passive);
+			root.removeEventListener('touchmove', wake, passive);
+			root.removeEventListener('keydown', wake, true);
+		};
+		return runtime;
+	}
+
+	/** Draw on the next frame and keep frames coming for a moment. */
+	private wake(canvas: Canvas, runtime: CanvasRuntime): void {
+		runtime.dirty = true;
+		runtime.wakeUntil = runtime.root.win.performance.now() + WAKE_MS;
+		if (this.canvasAwake(canvas, runtime)) this.requestLoop(runtime.root.win);
 	}
 
 	private frame(win: Window): boolean {
-		if (!this.windowNeedsFrames(win)) return false;
 		const now = win.performance.now();
+		if (!this.windowNeedsFrames(win, now)) return false;
 		const reduced = this.reducedMotion(win);
 		this.tick++;
 		for (const [canvas, runtime] of this.runtimes) {
 			if (runtime.root.win !== win || !this.canvasAwake(canvas, runtime)) continue;
 			this.drawCanvas(canvas, runtime, now, reduced);
 		}
-		return this.windowNeedsFrames(win);
+		return this.windowNeedsFrames(win, now);
 	}
 
 	private drawCanvas(canvas: Canvas, runtime: CanvasRuntime, now: number, reduced: boolean): void {
 		const viewChanged = this.readViewport(canvas, runtime);
-		const scale = scaleOf(canvas);
-		if (RADIUS * scale < MIN_SCREEN_RADIUS) {
-			if (!runtime.tooSmall) this.hideAll(runtime);
-			runtime.tooSmall = true;
-			return;
-		}
-		const leftTooSmall = runtime.tooSmall;
-		runtime.tooSmall = false;
-		if (viewChanged || runtime.geometryDirty || leftTooSmall) {
+		const radius = radiusFor(canvas);
+		const radiusChanged = Math.abs(radius - runtime.radius) > runtime.radius * 0.02;
+		if (radiusChanged) runtime.radius = radius;
+		if (viewChanged || runtime.geometryDirty || radiusChanged) {
 			this.rebuildVisible(runtime);
 			runtime.geometryDirty = false;
 		}
@@ -146,16 +190,17 @@ export class Animator {
 		let bboxChanged = false;
 		for (const state of runtime.visible) {
 			if (this.refreshGeometry(state)) bboxChanged = true;
-			this.place(state, now, reduced);
+			this.place(runtime, state, now, reduced);
 		}
-		if (!bboxChanged) return;
-
-		this.rebuildVisible(runtime);
-		for (const state of runtime.visible) {
-			if (state.painted === this.tick) continue;
-			this.refreshGeometry(state);
-			this.place(state, now, reduced);
+		if (bboxChanged) {
+			this.rebuildVisible(runtime);
+			for (const state of runtime.visible) {
+				if (state.painted === this.tick) continue;
+				this.refreshGeometry(state);
+				this.place(runtime, state, now, reduced);
+			}
 		}
+		runtime.dirty = false;
 	}
 
 	private readViewport(canvas: Canvas, runtime: CanvasRuntime): boolean {
@@ -178,16 +223,11 @@ export class Animator {
 		const cull = runtime.cull && view !== null;
 		const next: EdgeState[] = [];
 		for (const state of runtime.edges.values()) {
-			const on = !cull || hits(state.geometry, view, RADIUS);
+			const on = !cull || hits(state.geometry, view, runtime.radius);
 			this.setVisible(state, on);
 			if (on) next.push(state);
 		}
 		runtime.visible = next;
-	}
-
-	private hideAll(runtime: CanvasRuntime): void {
-		for (const state of runtime.edges.values()) this.setVisible(state, false);
-		runtime.visible = [];
 	}
 
 	private setVisible(state: EdgeState, visible: boolean): void {
@@ -208,12 +248,17 @@ export class Animator {
 		return true;
 	}
 
-	private place(state: EdgeState, now: number, reduced: boolean): void {
+	private place(runtime: CanvasRuntime, state: EdgeState, now: number, reduced: boolean): void {
 		const geom = state.geometry;
-		positionAt(geom, reduced ? geom.length / 2 : (now / 1000) * SPEED, this.point);
+		const travelled = (now / 1000) * SPEED;
+		positionAt(geom, reduced ? geom.length / 2 : state.reversed ? -travelled : travelled, this.point);
 		const x = this.point.x;
 		const y = this.point.y;
 		state.painted = this.tick;
+		if (state.radius !== runtime.radius) {
+			state.radius = runtime.radius;
+			state.dot.setAttribute('r', String(Math.round(runtime.radius * 100) / 100));
+		}
 		if (state.placed && Math.abs(x - state.lastX) < MIN_MOVE && Math.abs(y - state.lastY) < MIN_MOVE) return;
 		state.dot.setAttribute('transform', `translate(${x},${y})`);
 		state.lastX = x;
@@ -224,22 +269,49 @@ export class Animator {
 	private slowPass(): void {
 		for (const [canvas, runtime] of this.runtimes) {
 			if (this.paused.has(canvas)) continue;
-			const seen = new Set<CanvasEdge>();
+			// Canvases nobody can see are left alone until they come back.
+			if (!runtime.root.isShown() || runtime.root.doc.hidden) {
+				runtime.shown = false;
+				continue;
+			}
+			if (!runtime.shown) {
+				// Back on screen: its size and view may be new, so redraw.
+				runtime.shown = true;
+				this.wake(canvas, runtime);
+			}
+			// The view can move without input on the canvas: window resize, zoom to fit,
+			// a command. Catch that here, so a sleeping loop still notices.
+			const view = viewportOf(canvas);
+			const radius = radiusFor(canvas);
+			if ((view && !sameBBox(runtime.viewport, view)) || Math.abs(radius - runtime.radius) > runtime.radius * 0.02) {
+				this.wake(canvas, runtime);
+			}
+			const reduced = this.reducedMotion(runtime.root.win);
 			let changed = false;
+			if (runtime.reduced !== reduced) {
+				runtime.reduced = reduced;
+				for (const state of runtime.edges.values()) state.placed = false;
+				runtime.dirty = true;
+			}
+			const seen = new Set<CanvasEdge>();
 			for (const edge of canvas.edges.values()) {
-				const fill = resolveColor(getFlowDot(edge)?.color);
+				const data = edge.getData();
+				const fill = resolveColor(data.flowDot?.color);
 				if (!fill) continue;
 				const path = getPathEl(edge);
 				if (!path?.parentNode) continue;
 				const geometry = geometryFromPath(path, runtime.edges.get(edge)?.geometry ?? null);
 				if (!geometry) continue;
 				seen.add(edge);
+				const reversed = isReversed(data);
 				const state = runtime.edges.get(edge);
 				if (!state) {
 					runtime.edges.set(edge, {
 						edge,
 						color: fill,
+						reversed,
 						dot: createDot(path, fill),
+						radius: RADIUS,
 						geometry,
 						visible: false,
 						placed: false,
@@ -254,6 +326,12 @@ export class Animator {
 					state.color = fill;
 					state.dot.dataset.fill = fill;
 					state.dot.setCssProps({ '--cfd-color': fill });
+					runtime.dirty = true;
+				}
+				if (state.reversed !== reversed) {
+					state.reversed = reversed;
+					state.placed = false;
+					runtime.dirty = true;
 				}
 				if (state.geometry !== geometry) {
 					state.geometry = geometry;
@@ -268,7 +346,10 @@ export class Animator {
 				runtime.edges.delete(edge);
 				changed = true;
 			}
-			if (changed) runtime.geometryDirty = true;
+			if (changed) {
+				runtime.geometryDirty = true;
+				runtime.dirty = true;
+			}
 		}
 		this.syncLoops();
 	}
@@ -280,9 +361,20 @@ export class Animator {
 			&& !runtime.root.doc.hidden;
 	}
 
-	private windowNeedsFrames(win: Window): boolean {
+	/**
+	 * A canvas wants frames only while something on it moves or may have moved:
+	 * dots in view that are animating, a change still to draw, or recent input.
+	 * Otherwise the loop sleeps, and input or the slow pass wakes it.
+	 */
+	private canvasNeedsFrames(canvas: Canvas, runtime: CanvasRuntime, now: number): boolean {
+		if (!this.canvasAwake(canvas, runtime)) return false;
+		if (runtime.dirty || now < runtime.wakeUntil) return true;
+		return runtime.visible.length > 0 && !this.reducedMotion(runtime.root.win);
+	}
+
+	private windowNeedsFrames(win: Window, now: number): boolean {
 		for (const [canvas, runtime] of this.runtimes) {
-			if (runtime.root.win === win && this.canvasAwake(canvas, runtime)) return true;
+			if (runtime.root.win === win && this.canvasNeedsFrames(canvas, runtime, now)) return true;
 		}
 		return false;
 	}
@@ -290,12 +382,16 @@ export class Animator {
 	private syncLoops(): void {
 		const needed = new Set<Window>();
 		for (const [canvas, runtime] of this.runtimes) {
-			if (this.canvasAwake(canvas, runtime)) needed.add(runtime.root.win);
+			const win = runtime.root.win;
+			if (this.canvasNeedsFrames(canvas, runtime, win.performance.now())) needed.add(win);
 		}
-		for (const win of this.frames.keys()) {
+		for (const win of [...this.frames.keys()]) {
 			if (!needed.has(win)) this.stopLoop(win);
 		}
 		for (const win of needed) this.requestLoop(win);
+		for (const win of [...this.loopGen.keys()]) {
+			if (win.closed) this.loopGen.delete(win);
+		}
 	}
 
 	private requestLoop(win: Window): void {
@@ -351,11 +447,15 @@ export class Animator {
 		runtime.edges.clear();
 		runtime.visible = [];
 		runtime.geometryDirty = true;
+		runtime.dirty = true;
 	}
 
 	private dropCanvas(canvas: Canvas): void {
 		const runtime = this.runtimes.get(canvas);
-		if (runtime) this.clearEdges(runtime);
+		if (runtime) {
+			this.clearEdges(runtime);
+			runtime.unlisten();
+		}
 		this.controls.get(canvas)?.remove();
 		this.controls.delete(canvas);
 		this.controlObservers.get(canvas)?.disconnect();
@@ -420,7 +520,13 @@ function viewportOf(canvas: Canvas): BBox | null | undefined {
 	if (!box || !Number.isFinite(box.minX) || !Number.isFinite(box.minY) || !Number.isFinite(box.maxX) || !Number.isFinite(box.maxY)) {
 		return null;
 	}
+	// An empty box means the canvas has no size yet (just shown, or hidden): no reading.
+	if (box.maxX <= box.minX || box.maxY <= box.minY) return null;
 	return box;
+}
+
+function radiusFor(canvas: Canvas): number {
+	return Math.max(RADIUS, MIN_SCREEN_RADIUS / scaleOf(canvas));
 }
 
 function scaleOf(canvas: Canvas): number {

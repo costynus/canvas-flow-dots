@@ -5,6 +5,10 @@ export interface FlowDotData {
 export interface CanvasEdgeData {
 	id: string;
 	flowDot?: FlowDotData;
+	/** Missing means 'none'. */
+	fromEnd?: string;
+	/** Missing means 'arrow'. */
+	toEnd?: string;
 	[k: string]: unknown;
 }
 

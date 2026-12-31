@@ -16,9 +16,17 @@ export interface EdgeGeometry {
 }
 
 const MIN_SAMPLES = 16;
-const MAX_SAMPLES = 256;
-const SAMPLE_SPACING = 6;
-const NUMBER_RE = /[+-]?(?:\d+\.\d+|\d+\.|\.\d+|\d+)(?:[eE][+-]?\d+)?/g;
+const MAX_SAMPLES = 512;
+const SAMPLE_SPACING = 4; // DOM fallback only
+// Curves are cut into chords of about this length in parameter steps; tight bends get
+// shorter chords on their own, because the curve moves slowly there.
+const CURVE_CHORD = 8;
+const MIN_CURVE_STEPS = 8;
+const MAX_CURVE_STEPS = 512;
+// Bounds are padded a little: the curve can bulge slightly past the sampled points.
+const BOUNDS_PAD = 1;
+// One token: a command letter or a number (exponents included, such as 1e-7).
+const TOKEN_RE = /([MLCmlc])|([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)|([\s,]+)|(.)/g;
 
 export function geometryFromPath(path: SVGPathElement, previous: EdgeGeometry | null): EdgeGeometry | null {
 	const d = path.getAttribute('d');
@@ -27,28 +35,68 @@ export function geometryFromPath(path: SVGPathElement, previous: EdgeGeometry | 
 	return geometryFromD(d) ?? geometryFromDom(path, d);
 }
 
+/**
+ * Builds geometry from a path made of absolute M, L and C commands, which is what
+ * Obsidian writes for canvas edges: `M a L s M s C … c` plus an optional `M c L b`
+ * stub on the end without an arrow. Returns null for anything else.
+ */
 export function geometryFromD(d: string): EdgeGeometry | null {
-	const commands = d.replace(/[^a-zA-Z]/g, '');
-	const nums = parseNumbers(d);
-	if (commands === 'MC' && nums.length === 8) {
-		const [x0, y0, x1, y1, x2, y2, x3, y3] = nums;
-		if (x0 === undefined || y0 === undefined || x1 === undefined || y1 === undefined
-			|| x2 === undefined || y2 === undefined || x3 === undefined || y3 === undefined) return null;
-		return buildCubic(d, x0, y0, x1, y1, x2, y2, x3, y3);
+	const tokens = tokenize(d);
+	if (!tokens) return null;
+
+	const dense = new DenseBuilder();
+	let i = 0;
+	let command = '';
+	let started = false;
+	let cx = 0;
+	let cy = 0;
+	while (i < tokens.length) {
+		const token = tokens[i];
+		if (typeof token === 'string') {
+			command = token;
+			i++;
+			continue;
+		}
+		if (command === 'M') {
+			const x = tokens[i];
+			const y = tokens[i + 1];
+			if (typeof x !== 'number' || typeof y !== 'number') return null;
+			dense.moveTo(x, y);
+			cx = x;
+			cy = y;
+			started = true;
+			i += 2;
+			// Further pairs after M are implicit L commands.
+			command = 'L';
+		} else if (command === 'L') {
+			const x = tokens[i];
+			const y = tokens[i + 1];
+			if (!started || typeof x !== 'number' || typeof y !== 'number') return null;
+			dense.lineTo(x, y);
+			cx = x;
+			cy = y;
+			i += 2;
+		} else if (command === 'C') {
+			const c = tokens.slice(i, i + 6);
+			if (!started || c.length < 6 || c.some((v) => typeof v !== 'number')) return null;
+			const [x1, y1, x2, y2, x, y] = c as number[];
+			if (x1 === undefined || y1 === undefined || x2 === undefined || y2 === undefined || x === undefined || y === undefined) return null;
+			dense.cubicTo(cx, cy, x1, y1, x2, y2, x, y);
+			cx = x;
+			cy = y;
+			i += 6;
+		} else {
+			return null;
+		}
 	}
-	if (commands === 'ML' && nums.length === 4) {
-		const [x0, y0, x1, y1] = nums;
-		if (x0 === undefined || y0 === undefined || x1 === undefined || y1 === undefined) return null;
-		return buildLine(d, x0, y0, x1, y1);
-	}
-	return null;
+	if (!started) return null;
+	return dense.finish(d);
 }
 
 export function positionAt(geom: EdgeGeometry, distance: number, out: Point): void {
-	const n = geom.xs.length;
 	const x0 = geom.xs[0];
 	const y0 = geom.ys[0];
-	if (n === 0 || x0 === undefined || y0 === undefined) return;
+	if (x0 === undefined || y0 === undefined) return;
 	if (geom.length <= 0) {
 		out.x = x0;
 		out.y = y0;
@@ -56,17 +104,101 @@ export function positionAt(geom: EdgeGeometry, distance: number, out: Point): vo
 	}
 	let dist = distance % geom.length;
 	if (dist < 0) dist += geom.length;
-	writeAt(geom.xs, geom.ys, geom.cum, geom.length, dist, out);
+	writeAt(geom.xs, geom.ys, geom.cum, geom.cum.length, geom.length, dist, out);
 }
 
-function parseNumbers(d: string): number[] {
-	const out: number[] = [];
-	for (const match of d.matchAll(NUMBER_RE)) {
-		const raw = match[0];
-		if (raw === undefined) continue;
-		out.push(Number(raw));
+type Token = string | number;
+
+function tokenize(d: string): Token[] | null {
+	const out: Token[] = [];
+	for (const match of d.matchAll(TOKEN_RE)) {
+		if (match[1] !== undefined) {
+			// Relative commands are rare here; leave them to the DOM fallback.
+			if (match[1] !== match[1].toUpperCase()) return null;
+			out.push(match[1]);
+		} else if (match[2] !== undefined) {
+			const value = Number(match[2]);
+			if (!Number.isFinite(value)) return null;
+			out.push(value);
+		} else if (match[4] !== undefined) {
+			return null;
+		}
 	}
 	return out;
+}
+
+/** Collects the path as a polyline with the cumulative length at each point. */
+class DenseBuilder {
+	private xs: number[] = [];
+	private ys: number[] = [];
+	private cum: number[] = [];
+	private length = 0;
+
+	moveTo(x: number, y: number): void {
+		// A move to the current point (as Obsidian writes between stub and curve) adds nothing.
+		// A real jump keeps the same cumulative length, so the dot skips the gap.
+		const n = this.xs.length;
+		if (n > 0 && this.xs[n - 1] === x && this.ys[n - 1] === y) return;
+		this.push(x, y);
+	}
+
+	lineTo(x: number, y: number): void {
+		const n = this.xs.length;
+		const px = this.xs[n - 1] ?? x;
+		const py = this.ys[n - 1] ?? y;
+		this.length += Math.hypot(x - px, y - py);
+		this.push(x, y);
+	}
+
+	cubicTo(x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, x3: number, y3: number): void {
+		const rough = Math.hypot(x1 - x0, y1 - y0) + Math.hypot(x2 - x1, y2 - y1) + Math.hypot(x3 - x2, y3 - y2);
+		const steps = Math.min(MAX_CURVE_STEPS, Math.max(MIN_CURVE_STEPS, Math.ceil(rough / CURVE_CHORD)));
+		let px = x0;
+		let py = y0;
+		for (let i = 1; i <= steps; i++) {
+			const t = i / steps;
+			const u = 1 - t;
+			const a = u * u * u;
+			const b = 3 * u * u * t;
+			const c = 3 * u * t * t;
+			const e = t * t * t;
+			const x = a * x0 + b * x1 + c * x2 + e * x3;
+			const y = a * y0 + b * y1 + c * y2 + e * y3;
+			this.length += Math.hypot(x - px, y - py);
+			this.push(x, y);
+			px = x;
+			py = y;
+		}
+	}
+
+	finish(d: string): EdgeGeometry {
+		const xs = Float64Array.from(this.xs);
+		const ys = Float64Array.from(this.ys);
+		const cum = Float64Array.from(this.cum);
+		let minX = Infinity;
+		let minY = Infinity;
+		let maxX = -Infinity;
+		let maxY = -Infinity;
+		for (let i = 0; i < xs.length; i++) {
+			const x = xs[i] ?? 0;
+			const y = ys[i] ?? 0;
+			if (x < minX) minX = x;
+			if (y < minY) minY = y;
+			if (x > maxX) maxX = x;
+			if (y > maxY) maxY = y;
+		}
+		return { d, length: this.length, xs, ys, cum, ...padded(minX, minY, maxX, maxY) };
+	}
+
+	private push(x: number, y: number): void {
+		this.xs.push(x);
+		this.ys.push(y);
+		this.cum.push(this.length);
+	}
+}
+
+function padded(minX: number, minY: number, maxX: number, maxY: number): Pick<EdgeGeometry, 'minX' | 'minY' | 'maxX' | 'maxY'> {
+	return { minX: minX - BOUNDS_PAD, minY: minY - BOUNDS_PAD, maxX: maxX + BOUNDS_PAD, maxY: maxY + BOUNDS_PAD };
 }
 
 function sampleCount(length: number): number {
@@ -74,165 +206,51 @@ function sampleCount(length: number): number {
 	return Math.min(MAX_SAMPLES, Math.max(MIN_SAMPLES, Math.round(length / SAMPLE_SPACING)));
 }
 
-function buildLine(d: string, x0: number, y0: number, x1: number, y1: number): EdgeGeometry {
-	const length = Math.hypot(x1 - x0, y1 - y0);
-	const n = sampleCount(length);
-	const xs = new Float64Array(n);
-	const ys = new Float64Array(n);
-	const cum = new Float64Array(n);
-	for (let i = 0; i < n; i++) {
-		const t = n === 1 ? 0 : i / (n - 1);
-		xs[i] = x0 + (x1 - x0) * t;
-		ys[i] = y0 + (y1 - y0) * t;
-		cum[i] = length * t;
-	}
-	return {
-		d,
-		length,
-		xs,
-		ys,
-		cum,
-		minX: Math.min(x0, x1),
-		minY: Math.min(y0, y1),
-		maxX: Math.max(x0, x1),
-		maxY: Math.max(y0, y1),
-	};
-}
-
-function buildCubic(
-	d: string,
-	x0: number,
-	y0: number,
-	x1: number,
-	y1: number,
-	x2: number,
-	y2: number,
-	x3: number,
-	y3: number,
-): EdgeGeometry {
-	const rough = Math.hypot(x1 - x0, y1 - y0) + Math.hypot(x2 - x1, y2 - y1) + Math.hypot(x3 - x2, y3 - y2);
-	const denseN = Math.min(1024, Math.max(64, Math.ceil(rough / 2) || 64));
-	const dx = new Float64Array(denseN);
-	const dy = new Float64Array(denseN);
-	const dc = new Float64Array(denseN);
-	dx[0] = x0;
-	dy[0] = y0;
-	dc[0] = 0;
-	let px = x0;
-	let py = y0;
-	let length = 0;
-	const scratch: Point = { x: 0, y: 0 };
-	for (let i = 1; i < denseN; i++) {
-		cubicAt(i / (denseN - 1), x0, y0, x1, y1, x2, y2, x3, y3, scratch);
-		length += Math.hypot(scratch.x - px, scratch.y - py);
-		dx[i] = scratch.x;
-		dy[i] = scratch.y;
-		dc[i] = length;
-		px = scratch.x;
-		py = scratch.y;
-	}
-	const n = sampleCount(length);
-	const xs = new Float64Array(n);
-	const ys = new Float64Array(n);
-	const cum = new Float64Array(n);
-	for (let i = 0; i < n; i++) {
-		const dist = n === 1 ? 0 : (length * i) / (n - 1);
-		writeAt(dx, dy, dc, length, dist, scratch);
-		xs[i] = scratch.x;
-		ys[i] = scratch.y;
-		cum[i] = dist;
-	}
-	xs[0] = x0;
-	ys[0] = y0;
-	cum[0] = 0;
-	xs[n - 1] = x3;
-	ys[n - 1] = y3;
-	cum[n - 1] = length;
-	return {
-		d,
-		length,
-		xs,
-		ys,
-		cum,
-		minX: Math.min(x0, x1, x2, x3),
-		minY: Math.min(y0, y1, y2, y3),
-		maxX: Math.max(x0, x1, x2, x3),
-		maxY: Math.max(y0, y1, y2, y3),
-	};
-}
-
-function cubicAt(
-	t: number,
-	x0: number,
-	y0: number,
-	x1: number,
-	y1: number,
-	x2: number,
-	y2: number,
-	x3: number,
-	y3: number,
-	out: Point,
-): void {
-	const u = 1 - t;
-	const uu = u * u;
-	const tt = t * t;
-	const uuu = uu * u;
-	const ttt = tt * t;
-	const a = 3 * uu * t;
-	const b = 3 * u * tt;
-	out.x = uuu * x0 + a * x1 + b * x2 + ttt * x3;
-	out.y = uuu * y0 + a * y1 + b * y2 + ttt * y3;
-}
-
 function writeAt(
 	xs: Float64Array,
 	ys: Float64Array,
 	cum: Float64Array,
+	count: number,
 	length: number,
 	dist: number,
 	out: Point,
 ): void {
-	const x0 = xs[0];
-	const y0 = ys[0];
-	if (x0 === undefined || y0 === undefined || length <= 0) {
-		out.x = x0 ?? 0;
-		out.y = y0 ?? 0;
-		return;
-	}
-	const i = lowerBound(cum, dist);
-	if (i <= 0) {
+	const x0 = xs[0] ?? 0;
+	const y0 = ys[0] ?? 0;
+	if (count <= 1 || length <= 0) {
 		out.x = x0;
 		out.y = y0;
 		return;
 	}
-	const i0 = i - 1;
-	const c0 = cum[i0];
-	const c1 = cum[i];
-	const ax = xs[i0];
-	const ay = ys[i0];
-	const bx = xs[i];
-	const by = ys[i];
-	if (c0 === undefined || c1 === undefined || ax === undefined || ay === undefined || bx === undefined || by === undefined) {
+	if (dist >= length) {
+		out.x = xs[count - 1] ?? x0;
+		out.y = ys[count - 1] ?? y0;
+		return;
+	}
+	// First index whose cumulative length is greater than dist.
+	let lo = 0;
+	let hi = count - 1;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((cum[mid] ?? 0) <= dist) lo = mid + 1;
+		else hi = mid;
+	}
+	if (lo <= 0) {
 		out.x = x0;
 		out.y = y0;
 		return;
 	}
+	const i0 = lo - 1;
+	const c0 = cum[i0] ?? 0;
+	const c1 = cum[lo] ?? c0;
+	const ax = xs[i0] ?? x0;
+	const ay = ys[i0] ?? y0;
+	const bx = xs[lo] ?? ax;
+	const by = ys[lo] ?? ay;
 	const span = c1 - c0;
 	const t = span > 0 ? (dist - c0) / span : 0;
 	out.x = ax + (bx - ax) * t;
 	out.y = ay + (by - ay) * t;
-}
-
-function lowerBound(cum: Float64Array, dist: number): number {
-	let lo = 0;
-	let hi = cum.length - 1;
-	while (lo < hi) {
-		const mid = (lo + hi) >>> 1;
-		const value = cum[mid];
-		if (value === undefined || value < dist) lo = mid + 1;
-		else hi = mid;
-	}
-	return lo;
 }
 
 function geometryFromDom(path: SVGPathElement, d: string): EdgeGeometry | null {
@@ -260,16 +278,5 @@ function geometryFromDom(path: SVGPathElement, d: string): EdgeGeometry | null {
 		if (y > maxY) maxY = y;
 	}
 	if (!Number.isFinite(minX)) return null;
-	const pad = 8;
-	return {
-		d,
-		length,
-		xs,
-		ys,
-		cum,
-		minX: minX - pad,
-		minY: minY - pad,
-		maxX: maxX + pad,
-		maxY: maxY + pad,
-	};
+	return { d, length, xs, ys, cum, ...padded(minX, minY, maxX, maxY) };
 }
