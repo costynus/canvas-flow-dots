@@ -10,6 +10,7 @@ export default defineConfig(
 		'version-bump.mjs',
 		'versions.json',
 		'scripts/**',
+		'tests/**',
 		'main.js',
 		'package.json',
 		'package-lock.json',

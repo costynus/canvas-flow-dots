@@ -1,7 +1,15 @@
-import type { CanvasEdge, FlowDotData } from './types/canvas';
+import type { CanvasEdge, CanvasEdgeData, FlowDotData } from './types/canvas';
 
 export function getFlowDot(edge: CanvasEdge): FlowDotData | undefined {
 	return edge.getData().flowDot;
+}
+
+/**
+ * Dots follow the arrow. Only an edge with an arrow at its start and none at its end
+ * runs backwards (to → from); no arrows or arrows on both ends keep from → to.
+ */
+export function isReversed(data: CanvasEdgeData): boolean {
+	return data.fromEnd === 'arrow' && data.toEnd === 'none';
 }
 
 export function setFlowDots(edges: CanvasEdge[], color: string | null): void {
